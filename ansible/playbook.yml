@@ -1,0 +1,132 @@
+- name: Deployar API na EC2 do floci
+  hosts: api
+  gather_facts: false
+  become: false
+
+  vars:
+    app_dir: /opt/api-js
+    local_api_src: "{{ playbook_dir }}/../api-js"
+    api_port: 3000
+
+    db_host: rds
+    db_port: 5432
+    db_name: apidb
+    db_user: apiuser
+    db_password: apipassword
+
+  tasks:
+    - name: Conectar EC2 simulada na rede da aplicacao
+      shell: |
+        docker network inspect floci-api-network --format {% raw %}'{{range .Containers}}{{println .Name}}{{end}}'{% endraw %} | grep -q "^{{ inventory_hostname }}$" || docker network connect --alias api floci-api-network {{ inventory_hostname }}
+      delegate_to: localhost
+      changed_when: false
+
+    - name: Instalar Python para o Ansible
+      raw: dnf install -y python3
+
+    - name: Adicionar repositorio Node.js 20
+      shell: curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
+      args:
+        creates: /etc/yum.repos.d/nodesource-nodejs.repo
+
+    - name: Instalar Node.js
+      dnf:
+        name: nodejs
+        state: present
+
+    - name: Remover diretorio antigo da API
+      file:
+        path: "{{ app_dir }}"
+        state: absent
+
+    - name: Criar diretorio da aplicacao
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Copiar arquivos da API
+      copy:
+        src: "{{ item }}"
+        dest: "{{ app_dir }}/"
+        mode: preserve
+      loop:
+        - "{{ local_api_src }}/package.json"
+        - "{{ local_api_src }}/package-lock.json"
+        - "{{ local_api_src }}/database.js"
+        - "{{ local_api_src }}/index.js"
+        - "{{ local_api_src }}/modelIndex.js"
+        - "{{ local_api_src }}/router.js"
+        - "{{ local_api_src }}/seed.js"
+        - "{{ local_api_src }}/enderecos"
+        - "{{ local_api_src }}/fotos"
+        - "{{ local_api_src }}/interacoes"
+        - "{{ local_api_src }}/interesses"
+        - "{{ local_api_src }}/matches"
+        - "{{ local_api_src }}/mensagens"
+        - "{{ local_api_src }}/usuarios"
+
+    - name: Criar arquivo .env da API
+      copy:
+        dest: "{{ app_dir }}/.env"
+        content: |
+          DB_HOST={{ db_host }}
+          DB_PORT={{ db_port }}
+          DB_DATABASE={{ db_name }}
+          DB_NAME={{ db_name }}
+          DB_USER={{ db_user }}
+          DB_USERNAME={{ db_user }}
+          DB_PASSWORD={{ db_password }}
+          DATABASE_URL=postgresql://{{ db_user }}:{{ db_password }}@{{ db_host }}:{{ db_port }}/{{ db_name }}
+
+    - name: Instalar dependencias npm
+      shell: npm install --production
+      args:
+        chdir: "{{ app_dir }}"
+
+    - name: Subir as seeds no banco
+      shell: npm run seed
+      args:
+        chdir: "{{ app_dir }}"
+      environment:
+        DB_HOST: "{{ db_host }}"
+        DB_PORT: "{{ db_port }}"
+        DB_DATABASE: "{{ db_name }}"
+        DB_NAME: "{{ db_name }}"
+        DB_USER: "{{ db_user }}"
+        DB_USERNAME: "{{ db_user }}"
+        DB_PASSWORD: "{{ db_password }}"
+        DATABASE_URL: "postgresql://{{ db_user }}:{{ db_password }}@{{ db_host }}:{{ db_port }}/{{ db_name }}"
+
+    - name: Parar API antiga
+      shell: pkill -f "node index.js" || true
+
+    - name: Subir a API na EC2
+      shell: nohup npm start > /var/log/api-js.log 2>&1 &
+      args:
+        chdir: "{{ app_dir }}"
+      environment:
+        DB_HOST: "{{ db_host }}"
+        DB_PORT: "{{ db_port }}"
+        DB_DATABASE: "{{ db_name }}"
+        DB_NAME: "{{ db_name }}"
+        DB_USER: "{{ db_user }}"
+        DB_USERNAME: "{{ db_user }}"
+        DB_PASSWORD: "{{ db_password }}"
+        DATABASE_URL: "postgresql://{{ db_user }}:{{ db_password }}@{{ db_host }}:{{ db_port }}/{{ db_name }}"
+
+    - name: Aguardar API iniciar
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ api_port }}"
+        delay: 2
+        timeout: 30
+
+    - name: Verificar API
+      shell: curl -s http://localhost:3000/usuarios
+      register: response
+      changed_when: false
+
+    - name: Mostrar resposta
+      debug:
+        var: response.stdout
